@@ -1,8 +1,9 @@
 'use client';
-import { Suspense, useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { Suspense, useEffect, useState, useRef, useCallback, useMemo, useSyncExternalStore } from 'react';
 
 import Table from './components/table';
 import SearchBox from './components/searchBox';
+import type { TableData } from '@/types/hpo';
 
 export default function Home() {
   return (
@@ -18,70 +19,96 @@ export default function Home() {
 
 type HighlightEntry = { hpoIds: string[]; type: 'exact' | 'substring' };
 
-function buildWordHighlightMap(tableData: any[], preprocessSymptoms: string): Map<string, HighlightEntry> {
+const INITIAL_TABLE_DATA: TableData[] = [{
+  hpo: 'HP:0000001',
+  name: 'All',
+  chineseName: '所有表型',
+  definition: 'Ready',
+  definitionCn: '等待查询',
+  confidence: '-',
+  remark: '等待查询'
+}];
+
+const SETTINGS_EVENT = 'deephpo-settings-change';
+
+function subscribeSettings(onStoreChange: () => void): () => void {
+  const handler = () => onStoreChange();
+  window.addEventListener('storage', handler);
+  window.addEventListener(SETTINGS_EVENT, handler);
+  return () => {
+    window.removeEventListener('storage', handler);
+    window.removeEventListener(SETTINGS_EVENT, handler);
+  };
+}
+
+function readLocalSetting(key: string): string {
+  try {
+    return localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function useLocalSetting(key: string): string {
+  return useSyncExternalStore(
+    subscribeSettings,
+    () => readLocalSetting(key),
+    () => '',
+  );
+}
+
+function buildWordHighlightMap(tableData: TableData[], preprocessSymptoms: string): Map<string, HighlightEntry> {
   const map = new Map<string, HighlightEntry>();
 
+  const addWord = (rawWord: string, hpo: string, type: 'exact' | 'substring' = 'exact') => {
+    const word = rawWord.trim();
+    if (word.length < 2 || word.length > 20) return;
+    const entry = map.get(word);
+    if (entry) {
+      if (!entry.hpoIds.includes(hpo)) entry.hpoIds.push(hpo);
+      if (type === 'exact') entry.type = 'exact';
+    } else {
+      map.set(word, { hpoIds: [hpo], type });
+    }
+  };
+
   for (const row of tableData) {
-    const hpo = row.hpo as string;
-    const remark: string = row.remark || '';
+    const hpo = row.hpo;
+    const remark = row.remark || '';
+    if (!hpo || !remark || row.definition === 'ERROR' || row.definition === 'NOTFOUND') continue;
 
     // 表型匹配模式: "匹配词: word1, word2, ..."
     if (remark.startsWith('匹配词:')) {
-      const words = remark.replace('匹配词:', '').split(',').map(w => w.trim()).filter(Boolean);
-      for (const w of words) {
-        const entry = map.get(w);
-        if (entry) {
-          if (!entry.hpoIds.includes(hpo)) entry.hpoIds.push(hpo);
-        } else {
-          map.set(w, { hpoIds: [hpo], type: 'exact' });
-        }
-      }
-    } else if (remark && remark !== '直接匹配' && remark !== '查询失败' && remark !== '等待查询' && remark !== '预处理结果为空' && remark !== '系统错误') {
-      // LLM模式: remark 是LLM输出的症状描述，可能被改写
-      // 1. 完整词加入映射 (exact)
-      const words = remark.split(/[\s,，、；]+/).filter(w => w.length > 1);
-      for (const w of words) {
-        const entry = map.get(w);
-        if (entry) {
-          if (!entry.hpoIds.includes(hpo)) entry.hpoIds.push(hpo);
-          entry.type = 'exact';
-        } else {
-          map.set(w, { hpoIds: [hpo], type: 'exact' });
-        }
-      }
-      // 2. 拆分成子串（2~4字滑动窗口），子串也关联HPO (substring)
-      for (const w of words) {
-        if (w.length <= 2) continue;
-        for (let len = 4; len >= 2; len--) {
-          for (let i = 0; i <= w.length - len; i++) {
-            const sub = w.slice(i, i + len);
-            const existing = map.get(sub);
-            if (existing) {
-              if (!existing.hpoIds.includes(hpo)) existing.hpoIds.push(hpo);
-            } else {
-              map.set(sub, { hpoIds: [hpo], type: 'substring' });
-            }
-          }
-        }
-      }
+      remark.replace('匹配词:', '').split(',').forEach(w => addWord(w, hpo, 'exact'));
+      continue;
+    }
+
+    // LLM模式: remark 形如 "【症状词】→ 匹配理由"
+    const bracket = /【([^】]{1,40})】/g;
+    let matched = false;
+    let m: RegExpExecArray | null;
+    while ((m = bracket.exec(remark)) !== null) {
+      matched = true;
+      addWord(m[1], hpo, 'exact');
+    }
+
+    // 兜底：无【】标记时，取 "→" 之前的症状描述
+    if (!matched) {
+      const head = remark.split(/→|->/)[0];
+      if (head && head.length <= 20) addWord(head, hpo, 'exact');
     }
   }
 
-  // 也加入预处理提取的症状词（即使remark中没有直接匹配）
+  // 预处理提取的症状词：仅在 remark 中确实出现时关联
   if (preprocessSymptoms) {
     const symptomWords = preprocessSymptoms.split(/[\s、,;:.，。；：]+/).filter(w => w.length > 1);
     for (const w of symptomWords) {
-      if (!map.has(w)) {
-        for (const row of tableData) {
-          const remark: string = row.remark || '';
-          if (remark.includes(w)) {
-            const entry = map.get(w);
-            if (entry) {
-              if (!entry.hpoIds.includes(row.hpo)) entry.hpoIds.push(row.hpo);
-            } else {
-              map.set(w, { hpoIds: [row.hpo], type: 'exact' });
-            }
-          }
+      if (map.has(w)) continue;
+      for (const row of tableData) {
+        if (row.definition === 'ERROR' || row.definition === 'NOTFOUND') continue;
+        const remark = row.remark || '';
+        if (remark.includes(w)) {
+          addWord(w, row.hpo, 'substring');
         }
       }
     }
@@ -92,29 +119,34 @@ function buildWordHighlightMap(tableData: any[], preprocessSymptoms: string): Ma
 
 function HomeContent() {
   const [query, setQuery] = useState('');
-  const [searchType, setSearchType] = useState('matcher');
-  const [searchTrigger, setSearchTrigger] = useState(0);
+  const [searchType, setSearchType] = useState<'matcher' | 'searcher'>('matcher');
 
-  const [tableData, setTableData] = useState<any[]>([{
-    hpo: 'HP:0000001',
-    name: 'All',
-    chineseName: '所有表型',
-    definition: 'Ready',
-    definitionCn: '等待查询',
-    confidence: '-',
-    remark: '等待查询'
-  }]);
+  const [tableData, setTableData] = useState<TableData[]>(INITIAL_TABLE_DATA);
   const [isLoading, setIsLoading] = useState(false);
   const [streamingLog, setStreamingLog] = useState('');
   const [preprocessSymptoms, setPreprocessSymptoms] = useState('');
   const [elapsedTime, setElapsedTime] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
-  const [apiUrl, setApiUrl] = useState('');
-  const [apiKey, setApiKey] = useState('');
-  const [model, setModel] = useState('');
+  const [settingsError, setSettingsError] = useState('');
+  const [draftApiUrl, setDraftApiUrl] = useState('');
+  const [draftApiKey, setDraftApiKey] = useState('');
+  const [draftModel, setDraftModel] = useState('');
   const [defaultModel, setDefaultModel] = useState('');
   const abortControllerRef = useRef<AbortController | null>(null);
-  const tableContainerRef = useRef<HTMLDivElement>(null);
+  const isMountedRef = useRef(true);
+
+  // 通过 useSyncExternalStore 读取持久化设置，避免 SSR 水合不一致与 effect 同步 setState
+  const apiUrl = useLocalSetting('apiUrl');
+  const apiKey = useLocalSetting('apiKey');
+  const model = useLocalSetting('model');
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   const isInitial = tableData.length === 1 && tableData[0].hpo === 'HP:0000001' && tableData[0].remark === '等待查询';
   const wordHighlightMap = useMemo(() => {
@@ -122,182 +154,258 @@ function HomeContent() {
     return buildWordHighlightMap(tableData, preprocessSymptoms);
   }, [tableData, preprocessSymptoms, isInitial, isLoading]);
 
-  useEffect(() => {
-    const savedApiUrl = localStorage.getItem('apiUrl');
-    const savedApiKey = localStorage.getItem('apiKey');
-    const savedModel = localStorage.getItem('model');
-
-    if (savedApiUrl) setApiUrl(savedApiUrl);
-    if (savedApiKey) setApiKey(savedApiKey);
-    if (savedModel) setModel(savedModel);
-  }, []);
-
   // 拉取服务端默认模型（环境变量 MODEL）
   useEffect(() => {
     let cancelled = false;
     fetch('/api/config')
       .then(res => res.ok ? res.json() : null)
-      .then(data => {
-        if (!cancelled && data && typeof data.defaultModel === 'string') {
-          setDefaultModel(data.defaultModel);
+      .then((data: unknown) => {
+        if (
+          !cancelled &&
+          data &&
+          typeof data === 'object' &&
+          'defaultModel' in data &&
+          typeof (data as { defaultModel?: unknown }).defaultModel === 'string'
+        ) {
+          setDefaultModel((data as { defaultModel: string }).defaultModel);
         }
       })
       .catch(() => {});
     return () => { cancelled = true; };
   }, []);
 
+  // Escape 关闭设置弹窗（丢弃未保存的草稿）
+  useEffect(() => {
+    if (!showSettings) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowSettings(false);
+        setSettingsError('');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showSettings]);
+
   // 当前实际使用的模型：用户设置优先，否则使用服务端默认
   const activeModel = model || defaultModel;
 
+  /** 解析并处理单个 SSE 事件块 */
+  const handleSseEvent = useCallback((block: string) => {
+    let eventName = '';
+    const dataLines: string[] = [];
 
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith('event:')) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).replace(/^ /, ''));
+      }
+    }
+
+    if (dataLines.length === 0) return;
+    const dataStr = dataLines.join('\n');
+
+    if (eventName === 'stage') {
+      try {
+        const d = JSON.parse(dataStr) as { stage?: unknown; message?: unknown };
+        if (typeof d?.message === 'string') {
+          const prefix = typeof d.stage === 'string' ? `[${d.stage}] ` : '';
+          setStreamingLog(prev => (prev ? `${prev}\n${prefix}${d.message}` : `${prefix}${d.message}`));
+        }
+      } catch {
+        // 忽略格式异常的事件
+      }
+    } else if (eventName === 'candidates') {
+      try {
+        const d = JSON.parse(dataStr) as { count?: unknown };
+        if (typeof d?.count === 'number') {
+          setStreamingLog(prev => (prev ? `${prev}\n[搜索] 找到 ${d.count} 个候选术语` : `[搜索] 找到 ${d.count} 个候选术语`));
+        }
+      } catch {
+        // 忽略格式异常的事件
+      }
+    } else if (eventName === 'preprocess') {
+      try {
+        const d = JSON.parse(dataStr) as { symptoms?: unknown };
+        if (typeof d?.symptoms === 'string') {
+          setPreprocessSymptoms(d.symptoms);
+          if (d.symptoms) {
+            setStreamingLog(prev => (prev ? `${prev}\n[预处理] 提取症状: ${d.symptoms}` : `[预处理] 提取症状: ${d.symptoms}`));
+          }
+        }
+      } catch {
+        // 忽略格式异常的事件
+      }
+    } else if (eventName === 'data' || eventName === 'error') {
+      try {
+        const data = JSON.parse(dataStr) as unknown;
+        if (Array.isArray(data) && data.length > 0) {
+          setTableData(data as TableData[]);
+        }
+      } catch {
+        console.error('解析结果数据失败');
+      }
+    }
+  }, []);
+
+  // 仅在显式点击搜索时发起请求（保存设置不会自动重跑）
   const handleSearch = useCallback((searchQuery: string) => {
     setQuery(searchQuery);
-    setSearchTrigger(prev => prev + 1);
-  }, []);
-
-  const handleTypeChange = useCallback((newType: string) => {
-    setSearchType(newType);
-  }, []);
-
-  // Streaming 数据获取
-  useEffect(() => {
-    if (!query) {
+    if (!searchQuery) {
       setIsLoading(false);
       return;
     }
 
-    // 取消上一个请求
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-
+    abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    let isMounted = true;
+    const currentType = searchType;
+    const currentApiUrl = apiUrl;
+    const currentApiKey = apiKey;
+    const currentModel = model;
 
-    const fetchData = async () => {
+    const run = async () => {
       try {
         setIsLoading(true);
         setElapsedTime(0);
         setStreamingLog('');
         setPreprocessSymptoms('');
 
-        const res = await fetch(`/api/query?type=${searchType}&q=${encodeURIComponent(query)}`, {
+        const payload: Record<string, string> = {
+          type: currentType,
+          q: searchQuery,
+        };
+        if (currentApiUrl) payload.apiUrl = currentApiUrl;
+        if (currentApiKey) payload.apiKey = currentApiKey;
+        if (currentModel) payload.model = currentModel;
+
+        const res = await fetch('/api/query', {
+          method: 'POST',
           headers: {
-            'x-api-url': apiUrl,
-            'x-api-key': apiKey,
-            'x-model': model
+            'Content-Type': 'application/json',
           },
+          body: JSON.stringify(payload),
           signal: controller.signal
         });
 
         if (!res.ok) {
-          throw new Error(`请求失败 (${res.status})`);
+          let message = `请求失败 (${res.status})`;
+          try {
+            const err = (await res.json()) as { error?: unknown };
+            if (err && typeof err.error === 'string') message = err.error;
+          } catch {
+            // 响应体不是 JSON，保留默认信息
+          }
+          throw new Error(message);
         }
 
-        // 表型匹配模式：直接JSON响应
-        if (searchType === 'searcher') {
-          const data = await res.json();
-          if (isMounted && data && data.length > 0) {
-            setTableData(data);
+        // 表型匹配模式：直接 JSON 响应
+        if (currentType === 'searcher') {
+          const data = (await res.json()) as unknown;
+          if (isMountedRef.current && Array.isArray(data) && data.length > 0) {
+            setTableData(data as TableData[]);
           }
           return;
         }
 
-        // LLM模式：流式响应
-        const reader = res.body!.getReader();
+        if (!res.body) {
+          throw new Error('响应流不可用');
+        }
+
+        // LLM 模式：按 SSE 事件块流式解析（跨 chunk 安全）
+        const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
 
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (!isMountedRef.current || controller.signal.aborted) {
+            await reader.cancel();
+            return;
+          }
 
           buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-
-          let currentEvent = '';
-          for (const line of lines) {
-            if (line.startsWith('event: ')) {
-              currentEvent = line.slice(7).trim();
-            } else if (line.startsWith('data: ')) {
-              const dataStr = line.slice(6);
-              if (!isMounted) return;
-
-              if (currentEvent === 'keepalive') {
-                // 保持连接活跃
-              } else if (currentEvent === 'token') {
-                try {
-                  const tokenData = JSON.parse(dataStr);
-                  if (tokenData.content) {
-                    setStreamingLog(prev => prev + tokenData.content);
-                  }
-                } catch {}
-              } else if (currentEvent === 'stage') {
-                // 两轮查询阶段信息
-                try {
-                  JSON.parse(dataStr);
-                } catch {}
-              } else if (currentEvent === 'preprocess') {
-                try {
-                  const d = JSON.parse(dataStr);
-                  if (d.symptoms) setPreprocessSymptoms(d.symptoms);
-                } catch {}
-              } else if (currentEvent === 'candidates') {
-                // 搜索完成
-                try {
-                  JSON.parse(dataStr);
-                } catch {}
-              } else if (currentEvent === 'data') {
-                try {
-                  const data = JSON.parse(dataStr);
-                  if (data && data.length > 0) {
-                    setTableData(data);
-                  }
-                } catch {
-                  console.error('解析数据失败');
-                }
-              } else if (currentEvent === 'error') {
-                try {
-                  const errorData = JSON.parse(dataStr);
-                  setTableData(errorData);
-                } catch {
-                  console.error('解析错误信息失败');
-                }
-              }
-            }
+          const blocks = buffer.split(/\r?\n\r?\n/);
+          buffer = blocks.pop() || '';
+          for (const block of blocks) {
+            handleSseEvent(block);
           }
         }
-      } catch (error: any) {
-        if (error.name === 'AbortError') return;
-        console.error('数据获取失败:', error);
-        if (isMounted) {
+
+        // 刷新解码器尾部可能残留的多字节 UTF-8 字符
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+          for (const block of buffer.split(/\r?\n\r?\n/)) {
+            if (block.trim()) handleSseEvent(block);
+          }
+        }
+      } catch (error: unknown) {
+        if (error instanceof DOMException && error.name === 'AbortError') return;
+        if (error instanceof Error && error.name === 'AbortError') return;
+        const message = error instanceof Error ? error.message : '查询失败';
+        console.error('数据获取失败:', message);
+        if (isMountedRef.current) {
           setTableData([{
             hpo: 'HP:0000001',
             name: 'Error',
             chineseName: '搜索错误',
             definition: 'ERROR',
-            definitionCn: error.message || '查询失败',
+            definitionCn: message,
             confidence: '-',
             remark: '请检查网络或API配置'
           }]);
         }
       } finally {
-        if (isMounted) {
+        if (isMountedRef.current && abortControllerRef.current === controller) {
           setIsLoading(false);
         }
       }
     };
 
-    fetchData();
+    void run();
+  }, [searchType, apiUrl, apiKey, model, handleSseEvent]);
 
-    return () => {
-      isMounted = false;
-      controller.abort();
-    };
-  }, [searchTrigger, apiUrl, apiKey, model]);
+  const handleTypeChange = useCallback((newType: string) => {
+    setSearchType(newType === 'searcher' ? 'searcher' : 'matcher');
+  }, []);
+
+  const openSettings = useCallback(() => {
+    setDraftApiUrl(apiUrl);
+    setDraftApiKey(apiKey);
+    setDraftModel(model);
+    setSettingsError('');
+    setShowSettings(true);
+  }, [apiUrl, apiKey, model]);
+
+  const closeSettings = useCallback(() => {
+    setShowSettings(false);
+    setSettingsError('');
+  }, []);
+
+  const saveSettings = useCallback(() => {
+    const nextApiUrl = draftApiUrl.trim();
+    const nextApiKey = draftApiKey.trim();
+    const nextModel = draftModel.trim();
+
+    if (nextApiUrl && !nextApiKey) {
+      setSettingsError('自定义 API URL 时必须同时填写对应的 API Key');
+      return;
+    }
+
+    setSettingsError('');
+    try {
+      localStorage.setItem('apiUrl', nextApiUrl);
+      localStorage.setItem('apiKey', nextApiKey);
+      localStorage.setItem('model', nextModel);
+      window.dispatchEvent(new Event(SETTINGS_EVENT));
+    } catch {
+      // 隐私模式下 localStorage 可能不可用
+    }
+    setShowSettings(false);
+  }, [draftApiUrl, draftApiKey, draftModel]);
 
   // 计时器
   useEffect(() => {
@@ -319,6 +427,7 @@ function HomeContent() {
           target="_blank"
           rel="noopener noreferrer"
           className="p-2 text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 transition-colors"
+          aria-label="GitHub 仓库"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -331,8 +440,9 @@ function HomeContent() {
           </svg>
         </a>
         <button
-          onClick={() => setShowSettings(true)}
+          onClick={openSettings}
           className="p-2 text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 transition-colors"
+          aria-label="设置"
         >
           <svg
             xmlns="http://www.w3.org/2000/svg"
@@ -348,27 +458,43 @@ function HomeContent() {
 
       {/* 设置对话框 */}
       {showSettings && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-white dark:bg-gray-800 p-6 rounded-lg w-96">
-            <h2 className="text-xl font-bold mb-4">设置 (Anthropic API)</h2>
+        <div
+          className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeSettings();
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="settings-title"
+            className="bg-white dark:bg-gray-800 p-6 rounded-lg w-96"
+          >
+            <h2 id="settings-title" className="text-xl font-bold mb-4">设置 (Anthropic API)</h2>
             <div className="space-y-4">
               <div>
                 <label className="block text-sm font-medium mb-1">API URL</label>
                 <input
                   type="text"
-                  value={apiUrl}
-                  onChange={(e) => setApiUrl(e.target.value)}
+                  value={draftApiUrl}
+                  onChange={(e) => {
+                    setDraftApiUrl(e.target.value);
+                    if (settingsError) setSettingsError('');
+                  }}
                   placeholder="https://api.deepseek.com/anthropic"
                   className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:border-gray-600 text-sm"
                 />
-                <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">Anthropic Messages API 基础地址</p>
+                <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">Anthropic Messages API 基础地址（填写时需同时提供 API Key）</p>
               </div>
               <div>
                 <label className="block text-sm font-medium mb-1">API Key</label>
                 <input
                   type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
+                  value={draftApiKey}
+                  onChange={(e) => {
+                    setDraftApiKey(e.target.value);
+                    if (settingsError) setSettingsError('');
+                  }}
                   placeholder="sk-xxxxxxxxxxxxxxxx"
                   className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:border-gray-600 text-sm"
                 />
@@ -377,27 +503,27 @@ function HomeContent() {
                 <label className="block text-sm font-medium mb-1">Model</label>
                 <input
                   type="text"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder="deepseek-v4-pro"
+                  value={draftModel}
+                  onChange={(e) => setDraftModel(e.target.value)}
+                  placeholder={defaultModel || 'deepseek-v4-pro'}
                   className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:border-gray-600 text-sm"
                 />
               </div>
+              {settingsError && (
+                <p className="text-xs text-red-600 dark:text-red-400">{settingsError}</p>
+              )}
             </div>
             <div className="mt-6 flex justify-end space-x-2">
               <button
-                onClick={() => setShowSettings(false)}
+                type="button"
+                onClick={closeSettings}
                 className="px-4 py-2 text-sm font-medium rounded-lg bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600"
               >
                 取消
               </button>
               <button
-                onClick={() => {
-                  localStorage.setItem('apiUrl', apiUrl);
-                  localStorage.setItem('apiKey', apiKey);
-                  localStorage.setItem('model', model);
-                  setShowSettings(false);
-                }}
+                type="button"
+                onClick={saveSettings}
                 className="px-4 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700"
               >
                 保存
@@ -406,7 +532,6 @@ function HomeContent() {
           </div>
         </div>
       )}
-
 
       {/* Logo + Info */}
       <div className="flex items-center gap-4 mb-4">
@@ -446,13 +571,13 @@ function HomeContent() {
       {/* 左右布局：左侧表格，右侧输入框 */}
       <div className="flex gap-6 h-[calc(100vh-140px)]">
         {/* 左侧：结果表格 */}
-        <div ref={tableContainerRef} className="flex-1 min-w-0">
+        <div className="flex-1 min-w-0">
           <Table data={tableData} isLoading={isLoading} />
         </div>
 
-        {/* 右侧：输入框 + 流式输出 */}
+        {/* 右侧：输入框 + 流式进度 */}
         <div className="w-[400px] flex-shrink-0 flex flex-col gap-4">
-          <div className="flex-1">
+          <div className="flex-1 min-h-0">
             <SearchBox
               initialQuery={query}
               onSearch={handleSearch}
@@ -463,9 +588,9 @@ function HomeContent() {
               wordMap={wordHighlightMap}
             />
           </div>
-          {/* 流式日志 */}
+          {/* 流式进度日志 */}
           {isLoading && streamingLog && (
-            <div className="h-40 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 p-3 text-xs font-mono text-gray-700 dark:text-gray-300">
+            <div className="h-36 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 p-3 text-xs font-mono whitespace-pre-wrap text-gray-700 dark:text-gray-300">
               {streamingLog}
             </div>
           )}

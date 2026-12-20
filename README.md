@@ -19,7 +19,7 @@ DeepHPO是一个基于大语言模型的临床表型 HPO术语提取的Web应用
 采用「LLM 预处理 + 本地检索 + LLM 精确匹配」的三阶段流程，无需将整张术语表塞入上下文：
 
 1. **预处理**：LLM 从病历文本中提取患者当前存在的症状、既往病史与诊断，剔除否定症状与家族史，并可基于医学知识谨慎推断高度相关的核心症状。
-2. **本地检索**：自建 HPO 搜索引擎（前缀索引 + 关键词索引）对每个症状词检索候选术语，并通过 `hpo_names.txt` 的字符 trigram 索引做同义词扩展，合并去重后取前 50 条候选。
+2. **本地检索**：自建 HPO 搜索引擎（前缀索引 + 中文 bigram 索引 + 关键词索引）对每个症状词检索候选术语，并通过 `hpo_names.txt` 的字符 bigram 索引做同义词扩展，合并去重后取前 50 条候选；服务启动时自动预热索引。
 3. **精确匹配**：将候选术语表（`HP:ID | 英文名 | 中文名 | 中文定义`）注入 LLM 上下文，由 LLM 在候选中选出最匹配的术语，按「高/中/低」给出置信度，并识别否定语义避免误匹配。
 
 全流程以 SSE 流式返回阶段进度，前端实时展示。相较早期「整表注入」方案，上下文体积大幅缩减，仅传入候选术语。
@@ -31,11 +31,11 @@ DeepHPO是一个基于大语言模型的临床表型 HPO术语提取的Web应用
 2. 本地表型搜索模式：直接基于本地索引检索，无需调用 LLM
 3. 支持 Anthropic Messages API 格式的各种端点
 4. 输入文本中匹配词高亮，悬停可查看对应的 HPO ID
-5. 结果分页展示，支持导出为 TSV
+5. 结果分页展示，支持列显隐与导出为 TSV
 6. 网页设置按钮动态配置 API（保存在浏览器 localStorage，覆盖环境变量）
 
 ## 技术栈
-- **框架**：Next.js 14 + React 18 + TypeScript
+- **框架**：Next.js 16 + React 19 + TypeScript (Node.js >= 22)
 - **UI**：Tailwind CSS + TanStack Table
 - **AI**：兼容 Anthropic Messages API 格式的各种大模型（自部署默认 `deepseek-v4-pro`）
 
@@ -67,6 +67,15 @@ MODEL=deepseek-v4-pro
 
 # 日志控制 (true=启用日志, false=禁用日志)
 ENABLE_LOG=false
+
+# 单次查询最大字符数（默认 4000）
+MAX_QUERY_LENGTH=4000
+
+# 每 IP 每分钟最大请求数（0=关闭，默认 20）
+RATE_LIMIT_PER_MINUTE=20
+
+# 允许自定义 API URL 指向私网地址（默认 false，防止 SSRF）
+ALLOW_PRIVATE_API_URL=false
 ```
 
 #### 支持的API
@@ -74,6 +83,8 @@ ENABLE_LOG=false
 - 任何兼容 **Anthropic Messages API** 格式的端点
 
 **动态配置**: 你也可以在网页设置按钮中动态输入API配置（保存在浏览器 localStorage，会覆盖环境变量）。
+
+> 安全约定：一旦填写了自定义 `API URL`，就必须同时填写该端点的 `API Key`，服务端**不会**把环境变量里的密钥发给自定义地址；自定义地址指向内网/回环地址会被拒绝。
 
 
 ### 部署
@@ -90,14 +101,48 @@ npm run start
 npm run check-env
 ```
 
+类型检查与单元测试：
+
+```bash
+npm run typecheck
+npm run lint
+npm test
+```
+
 ### Docker 部署
 
-项目自带 Dockerfile（默认监听 7860 端口，适用于 Hugging Face Spaces）：
+项目自带 Dockerfile（基于本地代码构建，默认监听 7860 端口，适用于 Hugging Face Spaces）：
 
 ```bash
 docker build -t deephpo .
 docker run -p 7860:7860 --env-file .env.local deephpo
 ```
+
+镜像以非 root 用户运行，并内置 `/api/config` 健康检查。
+
+### 接口说明
+
+`POST /api/query`（`Content-Type: application/json`）
+
+```json
+{ "type": "matcher", "q": "患者1天前出现头晕、视物旋转……" }
+```
+
+- `type`：`matcher`（LLM 两轮匹配，返回 SSE 流）或 `searcher`（纯本地检索，返回 JSON）
+- `q`：临床文本，长度受 `MAX_QUERY_LENGTH` 限制
+- 自定义模型端点可通过请求体 `apiUrl` / `apiKey` / `model`（或同名 `x-api-*` 请求头）传入
+
+> 出于隐私考虑，接口只接受 POST，病历文本不会出现在 URL、访问日志或浏览器历史中；同时避免被跨站 GET 触发而消耗服务端额度。
+
+## 安全与隐私
+
+- **密钥**：服务端密钥只从环境变量读取，不会下发给浏览器；开启自定义端点时必须自带密钥。
+- **SSRF 防护**：自定义 `API URL` 仅允许 http/https，拒绝指向 localhost、内网、链路本地与保留地址，并禁用上游 HTTP 重定向（确需指向内网服务时显式设置 `ALLOW_PRIVATE_API_URL=true`）。
+- **限流**：`RATE_LIMIT_PER_MINUTE` 控制每 IP 每分钟请求数，防止服务端额度被刷。
+- **日志**：`ENABLE_LOG=false` 时不输出任何日志（含错误日志）；开启时自动对密钥/认证头/URL 凭据脱敏且不记录原始病历文本与完整模型响应。
+- **前端存储**：网页设置保存在浏览器 `localStorage`，共用设备请及时清除。
+
+线上版本会记录输入内容，**无隐私保护**，涉及真实病历请务必私有部署。
 
 ## 引用与许可
 

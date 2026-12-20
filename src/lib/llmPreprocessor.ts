@@ -4,6 +4,12 @@
  */
 
 import logger from './logger';
+import {
+  ApiConfig,
+  createRequestSignal,
+  messagesEndpoint,
+  safeUpstreamFetch,
+} from './apiConfig';
 
 export interface LLMPreprocessResult {
   symptoms: string[];              // 提取的症状列表
@@ -15,48 +21,61 @@ export interface LLMPreprocessResult {
   processingTime: number;          // 处理耗时
 }
 
+interface AnthropicContentBlock {
+  type?: string;
+  text?: string;
+}
+
+interface AnthropicMessageResponse {
+  model?: string;
+  stop_reason?: string;
+  content?: AnthropicContentBlock[];
+}
+
+const PREPROCESS_TIMEOUT_MS = 45_000;
+
+function toStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
 /**
  * 使用LLM进行预处理
+ * @param input 临床文本
+ * @param config 已解析并校验过的 API 配置
+ * @param signal 外部取消信号
  */
 export async function preprocessWithLLM(
   input: string,
-  apiConfig: {
-    apiUrl?: string;
-    apiKey?: string;
-    model?: string;
-  }
+  config: ApiConfig,
+  signal?: AbortSignal,
 ): Promise<LLMPreprocessResult> {
   const startTime = Date.now();
+  const reqSignal = createRequestSignal(PREPROCESS_TIMEOUT_MS, signal);
 
   try {
-    // 获取API配置
-    const token = (apiConfig.apiKey?.trim() || undefined) ||
-                  process.env.NEXT_PUBLIC_API_KEY ||
-                  process.env.API_KEY;
-    const apiUrl = (apiConfig.apiUrl?.trim() || undefined) ||
-                   process.env.NEXT_PUBLIC_API_URL ||
-                   process.env.API_URL ||
-                   'https://api.deepseek.com/anthropic';
-    const model = (apiConfig.model?.trim() || undefined) ||
-                  process.env.NEXT_PUBLIC_MODEL ||
-                  process.env.MODEL ||
-                  'deepseek-v4-pro';
+    const endpoint = messagesEndpoint(config.apiUrl);
+    logger.log(`[预处理] 请求: POST ${endpoint} | model=${config.model} | inputLen=${input.length}`);
 
-    if (!token) {
-      throw new Error('API Key未配置');
-    }
-
-    const endpoint = `${apiUrl}/v1/messages`;
-    logger.log(`[预处理] 请求: POST ${endpoint} | model=${model}`);
-    const response = await fetch(endpoint, {
+    const response = await safeUpstreamFetch(endpoint, {
       method: 'POST',
       headers: {
-        'x-api-key': token,
+        'x-api-key': config.token,
         'anthropic-version': '2023-06-01',
         'Content-Type': 'application/json'
       },
+      signal: reqSignal.signal,
       body: JSON.stringify({
-        model,
+        model: config.model,
         system: `你是一位临床文本分析专家。请从病历中提取患者当前存在的症状和体征。
 
 **严格规则**：
@@ -117,27 +136,28 @@ export async function preprocessWithLLM(
           role: 'user',
           content: input
         }],
-        max_tokens: 1024,
+        max_tokens: 2048,
         temperature: 0.1,
         thinking: { type: 'disabled' }
       })
     });
 
     if (!response.ok) {
-      const errorBody = await response.text();
-      logger.error(`[预处理] 失败 ${response.status}: ${errorBody.substring(0, 500)}`);
+      await response.body?.cancel().catch(() => {});
+      logger.error(`[预处理] 上游请求失败: status=${response.status}`);
       throw new Error(`LLM预处理失败: ${response.status}`);
     }
 
-    const data = await response.json();
-    logger.log(`[预处理] 响应: status=${response.status}`);
-    logger.log(`[预处理] 完整响应 keys: ${JSON.stringify(Object.keys(data))}`);
-    logger.log(`[预处理] data.content: ${JSON.stringify(data.content)}`);
-    logger.log(`[预处理] 完整响应体: ${JSON.stringify(data).substring(0, 1000)}`);
-    const rawOutput = data.content?.find((c: any) => c.type === 'text')?.text;
-    logger.log(`[预处理] 输出: ${rawOutput?.substring(0, 300)}`);
+    const data = (await response.json()) as AnthropicMessageResponse;
+    logger.log(`[预处理] 响应: status=${response.status}, stop_reason=${data.stop_reason ?? 'unknown'}, elapsed=${Date.now() - startTime}ms`);
 
-    if (!rawOutput) {
+    if (data.stop_reason === 'max_tokens') {
+      throw new Error('LLM预处理响应被截断，请精简输入后重试');
+    }
+
+    const rawOutput = data.content?.find(c => c?.type === 'text')?.text;
+
+    if (!rawOutput || typeof rawOutput !== 'string') {
       throw new Error('API响应中没有有效输出');
     }
 
@@ -156,11 +176,10 @@ export async function preprocessWithLLM(
       cleanOutput = jsonObjectMatch[0];
     }
 
-    // 方法3：更精确地匹配JSON对象（从第一个 { 到最后一个闭合的 }）
+    // 方法3：更精确地匹配JSON对象（从第一个 { 到匹配的闭合 }）
     if (!cleanOutput.startsWith('{')) {
       const firstBrace = cleanOutput.indexOf('{');
       if (firstBrace !== -1) {
-        // 找到匹配的闭合括号
         let depth = 0;
         let lastBrace = -1;
         for (let i = firstBrace; i < cleanOutput.length; i++) {
@@ -179,12 +198,12 @@ export async function preprocessWithLLM(
       }
     }
 
-    let parsed;
+    let parsed: unknown;
     try {
       parsed = JSON.parse(cleanOutput);
     } catch (e) {
-      // 最后尝试：使用正则提取JSON对象（不含s flag，使用[\s\S]代替）
-      const jsonRegex = /\{[\s\S]*?"symptoms"[\s\S]*?\[[\s\S]*?\][\s\S]*?\}/;
+      // 最后尝试：使用正则提取包含 symptoms 的 JSON 对象
+      const jsonRegex = /\{[\s\S]*?"symptoms"[\s\S]*?"familyHistory"[\s\S]*?\}/;
       const fallbackMatch = rawOutput.match(jsonRegex);
       if (fallbackMatch) {
         try {
@@ -197,27 +216,37 @@ export async function preprocessWithLLM(
       }
     }
 
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('JSON解析失败: 返回结构无效');
+    }
+
+    const record = parsed as Record<string, unknown>;
     const result: LLMPreprocessResult = {
-      symptoms: parsed.symptoms || [],
-      medicalHistory: parsed.medicalHistory || [],
-      diagnosis: parsed.diagnosis || [],
-      negatedSymptoms: parsed.negatedSymptoms || [],
-      familyHistory: parsed.familyHistory || [],
+      symptoms: toStringArray(record.symptoms),
+      medicalHistory: toStringArray(record.medicalHistory),
+      diagnosis: toStringArray(record.diagnosis),
+      negatedSymptoms: toStringArray(record.negatedSymptoms),
+      familyHistory: toStringArray(record.familyHistory),
       rawExtraction: rawOutput,
       processingTime: Date.now() - startTime
     };
 
-    return result;
+    logger.log(
+      `[预处理] 提取完成: symptoms=${result.symptoms.length}, history=${result.medicalHistory.length}, diagnosis=${result.diagnosis.length}`,
+    );
 
+    return result;
   } catch (error) {
     logger.error('LLM预处理错误:', error);
     throw error;
+  } finally {
+    reqSignal.cleanup();
   }
 }
 
 /**
  * 将预处理结果转换为查询字符串
- * 对复杂中文症状进行拆分，提高搜索命中率
+ * 仅保留完整症状词与人工定义的核心词根拆分，避免滑窗产生噪声词
  */
 export function preprocessResultToQuery(result: LLMPreprocessResult): string {
   const allItems = [
@@ -226,17 +255,20 @@ export function preprocessResultToQuery(result: LLMPreprocessResult): string {
     ...result.diagnosis
   ];
 
-  // 对每个症状进行拆分，提取核心关键词
   const expandedItems: string[] = [];
-  for (const item of allItems) {
-    expandedItems.push(item);
+  const seen = new Set<string>();
 
-    // 中文症状拆分策略
-    const subKeywords = extractSubKeywords(item);
-    for (const kw of subKeywords) {
-      if (!expandedItems.includes(kw) && kw.length >= 2) {
-        expandedItems.push(kw);
-      }
+  const add = (item: string) => {
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length < 2 || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    expandedItems.push(trimmed);
+  };
+
+  for (const item of allItems) {
+    add(item);
+    for (const kw of extractSubKeywords(item)) {
+      add(kw);
     }
   }
 
@@ -244,12 +276,11 @@ export function preprocessResultToQuery(result: LLMPreprocessResult): string {
 }
 
 /**
- * 从复杂症状描述中提取子关键词
+ * 从复杂症状描述中提取子关键词（仅保留经过整理的词根映射）
  */
 function extractSubKeywords(text: string): string[] {
   const keywords: string[] = [];
 
-  // 常见症状词根拆分映射
   const symptomPatterns: Array<[RegExp, string[]]> = [
     // 心血管症状
     [/胸闷痛|胸闷|胸痛/, ['胸闷', '胸痛']],
@@ -273,30 +304,5 @@ function extractSubKeywords(text: string): string[] {
     }
   }
 
-  // 通用拆分：提取2-4字符的子串
-  if (text.length > 4) {
-    for (let i = 0; i < text.length - 1; i++) {
-      // 提取2字词
-      if (i < text.length - 1) {
-        const twoChar = text.substring(i, i + 2);
-        if (/^[a-zA-Z\u4e00-\u9fa5]+$/.test(twoChar)) {
-          keywords.push(twoChar);
-        }
-      }
-      // 提取3字词
-      if (i < text.length - 2) {
-        const threeChar = text.substring(i, i + 3);
-        if (/^[a-zA-Z\u4e00-\u9fa5]+$/.test(threeChar)) {
-          keywords.push(threeChar);
-        }
-      }
-    }
-  }
-
-  return keywords;
+  return Array.from(new Set(keywords));
 }
-
-export default {
-  preprocessWithLLM,
-  preprocessResultToQuery
-};

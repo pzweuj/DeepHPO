@@ -51,14 +51,15 @@ public/hpo_terms_cn.json (旧)   │
 把官方 `hp.obo` 放在 `tools/hp.obo`：
 
 ```bash
-# 下载到 tools/ 目录
 curl -L -o tools/hp.obo http://purl.obolibrary.org/obo/hp.obo
 ```
 
-> **注意**：`hpo_obo2json.py` 的输入 / 输出路径是裸的 `hp.obo` / `hpo_terms.json`，必须在 `tools/` 目录里运行。
+脚本默认读取 `tools/hp.obo`、写出 `tools/hpo_terms.json`（路径基于脚本自身位置，可从任意目录运行）：
 
 ```bash
-cd tools && python hpo_obo2json.py && cd ..
+python tools/hpo_obo2json.py
+# 或显式指定路径
+python tools/hpo_obo2json.py tools/hp.obo tools/hpo_terms.json
 ```
 
 产物：`tools/hpo_terms.json`（含全部 HPO Term，每条带 `id`/`name`/`definition`/`is_a`）。
@@ -73,25 +74,31 @@ python tools/hpo_old2dl.py
 
 产物：`tools/done_list.txt`，每行一个 HPO ID。
 
-> **注意**：脚本里的路径是相对项目根的（`public/...`、`tools/...`），所以必须从项目根运行。
+> 脚本内部用 `pathlib` 定位项目根目录，可从任意目录运行。
 
 ### 3. 增量翻译 → `hpo_terms_cn_new.json`
 
 由 `tools/hpo_en2ch.py` 完成（调用 LLM 接口）。脚本会读取 `tools/hpo_terms.json` 与 `tools/done_list.txt`，只翻译"在 obo 里、不在 done list 里"的差集，写出 `tools/hpo_terms_cn_new.json`。
 
-> 此步骤通常由人工触发（耗时长、可能需要分批/重试），不在自动化流水线中。
+```bash
+# 推荐：密钥走环境变量，避免进入 shell 历史 / 进程列表
+LLM_API_KEY=sk-xxx python tools/hpo_en2ch.py
+
+# 可选覆盖端点与模型
+LLM_API_URL=https://api.deepseek.com/v1/chat/completions \
+LLM_MODEL=deepseek-chat \
+LLM_API_KEY=sk-xxx python tools/hpo_en2ch.py
+```
+
+脚本特性：单条请求 60s 超时、429/5xx 指数退避重试、逐条 flush 写入，中断后重新运行只补未完成的条目。
 
 ### 4. 合并新旧 → `hpo_terms_cn_merge.json`
 
-`hpo_merge_old.py` 内部读的是裸文件名 `hpo_terms_cn_new.json` 和 `hpo_terms_cn.json`，期望两者同目录。所以要把 `public/hpo_terms_cn.json` 临时复制到 `tools/`，运行后再清理临时副本：
-
 ```bash
-cp public/hpo_terms_cn.json tools/hpo_terms_cn.json
-cd tools && python hpo_merge_old.py && cd ..
-rm tools/hpo_terms_cn.json   # 删掉临时副本，原文件依然在 public/
+python tools/hpo_merge_old.py
 ```
 
-产物：`tools/hpo_terms_cn_merge.json`。脚本会：
+脚本直接读取 `tools/hpo_terms_cn_new.json` 与 `public/hpo_terms_cn.json`（无需手动复制文件），产物：`tools/hpo_terms_cn_merge.json`。它会：
 
 - 自动剥除新条目里多余的 `is_a` 字段
 - 用新条目覆盖同 key 的旧条目
@@ -162,7 +169,7 @@ rm -f tools/hp.obo \
 
 ## 易踩坑速查
 
-- **`hpo_obo2json.py` / `hpo_merge_old.py`** 用了裸相对路径，必须从 `tools/` 目录运行；其他脚本可在项目根运行。
+- 所有脚本都用 `pathlib` 基于自身位置解析路径，可从任意目录运行；`hpo_en2ch.py` 的密钥建议走 `LLM_API_KEY` 环境变量。
 - **Windows 终端打印中文乱码**：脚本写出的 JSON / TXT 都是 UTF-8（`ensure_ascii=False`），文件本身没问题，只是终端 `print()` 时显示乱码，可忽略。
 - **多行 `name_cn`**：必须在合并后、提取名称前清掉，否则 `hpo_names.txt` 会出现"半截 name"。
 - **去重导致名称数下降**：当新增条目的 `name_cn` 与库里旧条目相同（如修复 obsolete 时落到同一个现代术语）时，`hpo_names.txt` 总条数会比预期略少，属正常。
